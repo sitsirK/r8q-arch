@@ -1,0 +1,229 @@
+From: Milordick <115493538+Milordick@users.noreply.github.com>
+Subject: [PATCH] r8q: sound: soc: cs35l41 and sm8250 TDM 32-bit slot support
+
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -758,7 +758,7 @@
+ {
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
+ 	unsigned int rate = params_rate(params);
+-	u8 asp_wl;
++	u8 asp_width, asp_wl;
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(cs35l41_fs_rates); i++) {
+@@ -771,7 +771,13 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	asp_wl = params_width(params);
++	/*
++	 * ASP_RX_WL and ASP_TX_WL take 12 to 24 bits; the slot can be wider.
++	 * A 32-bit sample in a 32-bit slot is received as its 24 most
++	 * significant bits, as the HDA configuration of this part does.
++	 */
++	asp_width = params_physical_width(params);
++	asp_wl = min(params_width(params), 24);
+ 
+ 	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
+ 			   CS35L41_GLOBAL_FS_MASK,
+@@ -780,14 +786,14 @@
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+ 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+ 				   CS35L41_ASP_WIDTH_RX_MASK,
+-				   asp_wl << CS35L41_ASP_WIDTH_RX_SHIFT);
++				   asp_width << CS35L41_ASP_WIDTH_RX_SHIFT);
+ 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_RX_WL,
+ 				   CS35L41_ASP_RX_WL_MASK,
+ 				   asp_wl << CS35L41_ASP_RX_WL_SHIFT);
+ 	} else {
+ 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+ 				   CS35L41_ASP_WIDTH_TX_MASK,
+-				   asp_wl << CS35L41_ASP_WIDTH_TX_SHIFT);
++				   asp_width << CS35L41_ASP_WIDTH_TX_SHIFT);
+ 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_TX_WL,
+ 				   CS35L41_ASP_TX_WL_MASK,
+ 				   asp_wl << CS35L41_ASP_TX_WL_SHIFT);
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -10,6 +10,7 @@
+ #include <sound/pcm_params.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/jack.h>
++#include <sound/cs35l41.h>
+ #include <linux/input-event-codes.h>
+ #include "qdsp6/q6afe.h"
+ #include "common.h"
+@@ -63,10 +64,18 @@
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 					SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++	struct qcom_snd_tdm_slot_cfg cpu_cfg;
++	struct qcom_snd_tdm_slot_cfg codec_cfg;
++	int ret;
+ 
+ 	rate->min = rate->max = 48000;
+ 	channels->min = channels->max = 2;
+-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++
++	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
++	if (!ret && cpu_cfg.slot_width == 32)
++		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
++	else
++		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 
+ 	return 0;
+ }
+@@ -151,11 +160,152 @@
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
++}
++
++static int sm8250_tdm_clk_id(unsigned int dai_id)
++{
++	switch (dai_id) {
++	case PRIMARY_TDM_RX_0 ... PRIMARY_TDM_TX_7:
++		return Q6AFE_LPASS_CLK_ID_PRI_TDM_IBIT;
++	case SECONDARY_TDM_RX_0 ... SECONDARY_TDM_TX_7:
++		return Q6AFE_LPASS_CLK_ID_SEC_TDM_IBIT;
++	case TERTIARY_TDM_RX_0 ... TERTIARY_TDM_TX_7:
++		return Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT;
++	case QUATERNARY_TDM_RX_0 ... QUATERNARY_TDM_TX_7:
++		return Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT;
++	case QUINARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
++		return Q6AFE_LPASS_CLK_ID_QUIN_TDM_IBIT;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int sm8250_tdm_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai;
++	struct qcom_snd_tdm_slot_cfg cpu_cfg;
++	struct qcom_snd_tdm_slot_cfg codec_cfg;
++	unsigned int slots[8];
++	unsigned int channels;
++	int clk_id, bclk_freq, ret, i;
++
++	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
++	if (ret)
++		return ret == -ENOENT ? 0 : ret;
++
++	if (!cpu_cfg.slots || cpu_cfg.slot_width < 16 || (cpu_cfg.slot_width % 8))
++		return -EINVAL;
++
++	bclk_freq = snd_soc_tdm_params_to_bclk(params, cpu_cfg.slot_width,
++					       cpu_cfg.slots, 1);
++	if (bclk_freq <= 0)
++		return -EINVAL;
++
++	clk_id = sm8250_tdm_clk_id(cpu_dai->id);
++	if (clk_id < 0)
++		return clk_id;
++
++	ret = snd_soc_dai_set_sysclk(cpu_dai, clk_id, bclk_freq,
++				     substream->stream);
++	if (ret && ret != -ENOTSUPP)
++		return ret;
++
++	ret = snd_soc_dai_set_tdm_slot(cpu_dai, cpu_cfg.tx_mask, cpu_cfg.rx_mask,
++				       cpu_cfg.slots, cpu_cfg.slot_width);
++	if (ret)
++		return ret;
++
++	channels = params_channels(params);
++	if (!channels || channels > ARRAY_SIZE(slots))
++		return -EINVAL;
++
++	for (i = 0; i < channels; i++)
++		slots[i] = i * (cpu_cfg.slot_width / 8);
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
++						  channels, slots);
++	else
++		ret = snd_soc_dai_set_channel_map(cpu_dai, channels, slots,
++						  0, NULL);
++	if (ret && ret != -ENOTSUPP)
++		return ret;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		unsigned int codec_slot = i;
++
++		ret = snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_BC_FC |
++					  SND_SOC_DAIFMT_NB_NF |
++					  SND_SOC_DAIFMT_DSP_A);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++
++		ret = snd_soc_dai_set_tdm_slot(codec_dai, codec_cfg.tx_mask,
++					       codec_cfg.rx_mask,
++					       codec_cfg.slots,
++					       codec_cfg.slot_width);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++
++		if (codec_dai->component && codec_dai->component->driver &&
++		    codec_dai->component->driver->name &&
++		    !strcmp(codec_dai->component->driver->name,
++			    "cs35l41-codec") &&
++		    codec_dai->component->driver->set_sysclk) {
++			ret = snd_soc_component_set_sysclk(codec_dai->component,
++							   CS35L41_CLKID_SCLK,
++							   0, bclk_freq,
++							   SND_SOC_CLOCK_IN);
++			if (ret && ret != -ENOTSUPP)
++				return ret;
++		}
++
++		ret = snd_soc_dai_set_sysclk(codec_dai, 0, bclk_freq,
++					     SND_SOC_CLOCK_IN);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++
++		if (codec_dai->component && codec_dai->component->name_prefix) {
++			if (!strcmp(codec_dai->component->name_prefix, "Right"))
++				codec_slot = 1;
++			else if (!strcmp(codec_dai->component->name_prefix, "Left"))
++				codec_slot = 0;
++		}
++
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++			ret = snd_soc_dai_set_channel_map(codec_dai, 0, NULL,
++							  1, &codec_slot);
++		else
++			ret = snd_soc_dai_set_channel_map(codec_dai, 1,
++							  &codec_slot, 0, NULL);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	switch (cpu_dai->id) {
++	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
++		return sm8250_tdm_hw_params(substream, params);
++	default:
++		return 0;
++	}
+ }
+ 
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+ 	.shutdown = qcom_snd_sdw_shutdown,
++	.hw_params = sm8250_snd_hw_params,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };

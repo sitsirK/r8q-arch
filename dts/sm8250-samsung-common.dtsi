@@ -327,6 +327,16 @@
 		 * pm8150a_l6 / pm8150a_l9. Both are PLDOs on an 8 mV grid from
 		 * 1.504 V, and these limits are on it.
 		 */
+		/* Digital mic bias (sub-mic / DMIC2/3 on VA macro) */
+		vreg_l4c_1p8: ldo4 {
+			regulator-name = "vreg_l4c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
 		vreg_l6c_2p96: ldo6 {
 			regulator-name = "vreg_l6c_2p96";
 			regulator-min-microvolt = <1800000>;

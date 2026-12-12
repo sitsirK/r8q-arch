@@ -1,0 +1,11 @@
+[Unit]
+Description=Enable r8q ADSP, CS35L41 amplifiers, and SM8250 audio card
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/r8q-audio-up.sh
+
+[Install]
+WantedBy=multi-user.target
