@@ -1,0 +1,12 @@
+[Unit]
+Description=Configure QCA6390 Bluetooth public BD_ADDR
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/r8q-bt-addr.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
