@@ -1,0 +1,35 @@
+From: Milordick <115493538+Milordick@users.noreply.github.com>
+Subject: [PATCH] r8q: scsi: ufs: disable WriteBooster on Samsung KLUDG4UHDB-B2D1
+
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -300,6 +300,9 @@
+ 		   UFS_DEVICE_QUIRK_HOST_PA_TACTIVATE |
+ 		   UFS_DEVICE_QUIRK_PA_HIBER8TIME |
+ 		   UFS_DEVICE_QUIRK_RECOVERY_FROM_DL_NAC_ERRORS },
++	{ .wmanufacturerid = UFS_VENDOR_SAMSUNG,
++	  .model = "KLUDG4UHDB-B2D1",
++	  .quirk = UFS_DEVICE_QUIRK_NO_WRITE_BOOSTER },
+ 	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX,
+ 	  .model = UFS_ANY_MODEL,
+ 	  .quirk = UFS_DEVICE_QUIRK_HOST_PA_SAVECONFIGTIME },
+@@ -8577,6 +8580,9 @@
+ 	if (!ufshcd_is_wb_allowed(hba))
+ 		return;
+ 
++	if (hba->dev_quirks & UFS_DEVICE_QUIRK_NO_WRITE_BOOSTER)
++		goto wb_disabled;
++
+ 	/*
+ 	 * Probe WB only for UFS-2.2 and UFS-3.1 (and later) devices or
+ 	 * UFS devices with quirk UFS_DEVICE_QUIRK_SUPPORT_EXTENDED_FEATURES
+--- a/include/ufs/ufs_quirks.h
++++ b/include/ufs/ufs_quirks.h
+@@ -109,4 +109,7 @@
+ /* Some UFS 4 devices do not support the qTimestamp attribute */
+ #define UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT	(1 << 13)
+ 
++/* Some UFS devices advertise WriteBooster support but reject its queries */
++#define UFS_DEVICE_QUIRK_NO_WRITE_BOOSTER	BIT(14)
++
+ #endif /* UFS_QUIRKS_H_ */

@@ -1,0 +1,1 @@
+ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/usr/bin/chgrp wheel /sys$devpath/brightness", RUN+="/usr/bin/chmod 0664 /sys$devpath/brightness"
