@@ -102,7 +102,7 @@
 		over-voltage-threshold-microvolt = <4500000>;
 		charge-full-design-microamp-hours = <4500000>;
 		constant-charge-voltage-max-microvolt = <4350000>;
-		constant-charge-current-max-microamp = <1500000>;
+		constant-charge-current-max-microamp = <3000000>;
 	};
 };
 
@@ -204,6 +204,14 @@
 		monitored-battery = <&battery>;
 		interrupt-parent = <&max77705>;
 		interrupts = <0>;
+
+		regulators {
+			max77705_otg_vbus: otg-vbus {
+				regulator-name = "max77705-otg-vbus";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <5000000>;
+			};
+		};
 	};
 
 	/*
@@ -217,6 +225,7 @@
 		reg = <0x25>;
 		interrupt-parent = <&max77705>;
 		interrupts = <3>;
+		vbus-supply = <&max77705_otg_vbus>;
 	};
 
 	/*

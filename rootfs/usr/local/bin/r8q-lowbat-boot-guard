@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -u
+BAT=/sys/class/power_supply/max170xx_battery
+CHG=/sys/class/power_supply/max77705-charger
+if [ ! -d "$BAT" ]; then
+    modprobe -q max77705 || true
+    modprobe -q max77705_charger || true
+    modprobe -q max77705_usbc || true
+    modprobe -q max17042_battery || true
+    for _ in $(seq 10); do
+        [ -d "$BAT" ] && break
+        sleep 0.2
+    done
+fi
+[ -d "$BAT" ] || exit 0
+
+read_int() { cat "$1" 2>/dev/null || echo 0; }
+ocv=$(read_int "$BAT/voltage_ocv")
+[ "$ocv" -le 0 ] && ocv=$(read_int "$BAT/voltage_now")
+online=$(read_int "$CHG/online")
+
+if [ "$ocv" -gt 0 ] && [ "$ocv" -lt 3500000 ] && [ "$online" -eq 0 ]; then
+    logger -t r8q-lowbat-guard "Critical OCV=$ocv uV without charger, powering off"
+    systemctl poweroff --no-block
+    exit 0
+fi
+
+if [ "$ocv" -gt 0 ] && [ "$ocv" -lt 3650000 ] && [ "$online" -eq 1 ]; then
+    logger -t r8q-lowbat-guard "Low OCV=$ocv uV on charger, holding until >=3.68V"
+    declare -A SAVED_GOV
+    for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+        [ -r "$g" ] && SAVED_GOV["$g"]=$(cat "$g" 2>/dev/null || true)
+        [ -w "$g" ] && echo powersave > "$g" 2>/dev/null || true
+    done
+    BL=$(echo /sys/class/backlight/*/brightness | awk "{print \$1}")
+    SAVED_BL=""
+    if [ -w "$BL" ]; then
+        SAVED_BL=$(cat "$BL" 2>/dev/null || true)
+        echo 0 > "$BL" 2>/dev/null || true
+    fi
+    i=0
+    while [ $i -lt 15 ]; do
+        sleep 1
+        ocv=$(read_int "$BAT/voltage_ocv")
+        [ "$ocv" -le 0 ] && ocv=$(read_int "$BAT/voltage_now")
+        online=$(read_int "$CHG/online")
+        [ "$online" -eq 0 ] && break
+        [ "$ocv" -ge 3680000 ] && break
+        i=$((i + 1))
+    done
+    [ -n "$SAVED_BL" ] && [ -w "$BL" ] && echo "$SAVED_BL" > "$BL" 2>/dev/null || true
+    for g in "${!SAVED_GOV[@]}"; do
+        [ -n "${SAVED_GOV[$g]}" ] && [ -w "$g" ] && echo "${SAVED_GOV[$g]}" > "$g" 2>/dev/null || true
+    done
+    logger -t r8q-lowbat-guard "Resuming (ocv=$ocv uV)"
+fi

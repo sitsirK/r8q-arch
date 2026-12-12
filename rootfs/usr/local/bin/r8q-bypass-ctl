@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+P=/sys/class/power_supply/max77705-charger/device/bypass_charging
+CHG=/sys/class/power_supply/max77705-charger
+case "${1:-status}" in
+    on|1)
+        online=$(cat "$CHG/online" 2>/dev/null || echo 0)
+        ilim=$(cat "$CHG/input_current_limit" 2>/dev/null || echo 0)
+        if [ "$online" -ne 1 ] || [ "$ilim" -lt 1000000 ]; then
+            echo "Refusing bypass: online=$online ilim=$ilim uA" >&2
+            exit 1
+        fi
+        echo 1 > "$P"
+        ;;
+    off|0) echo 0 > "$P" ;;
+    toggle)
+        cur=$(cat "$P")
+        if [ "$cur" -eq 0 ]; then "$0" on; else "$0" off; fi
+        ;;
+    status) cat "$P" ;;
+    *) echo "Usage: $0 {on|off|toggle|status}" >&2; exit 2 ;;
+esac

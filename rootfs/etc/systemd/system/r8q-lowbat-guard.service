@@ -1,0 +1,14 @@
+[Unit]
+Description=R8Q Low-Battery Bootloop Guard
+After=r8q-touch.service r8q-battery.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/r8q-lowbat-boot-guard
+TimeoutStartSec=20
+TimeoutStopSec=3s
+
+[Install]
+WantedBy=multi-user.target

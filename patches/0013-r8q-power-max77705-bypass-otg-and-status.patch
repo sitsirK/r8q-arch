@@ -1,0 +1,301 @@
+From: Milordick <115493538+Milordick@users.noreply.github.com>
+Subject: [PATCH] r8q: power: max77705 bypass charging, OTG VBUS, and status fixes
+
+--- a/drivers/power/supply/max77705_charger.c
++++ b/drivers/power/supply/max77705_charger.c
+@@ -17,6 +17,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/driver.h>
+ 
+ static const char *max77705_charger_model		= "max77705";
+ static const char *max77705_charger_manufacturer	= "Maxim Integrated";
+@@ -57,6 +58,9 @@
+ 		if (err < 0)
+ 			return IRQ_HANDLED;
+ 
++		if (regval <= 0x10)
++			break;
++
+ 		regval--;
+ 
+ 		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
+@@ -177,7 +181,7 @@
+ 
+ 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+ 	if (!chg_en) {
+-		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return 0;
+ 	}
+ 
+@@ -201,11 +205,18 @@
+ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
+ {
+ 	struct regmap *regmap = chg->regmap;
+-	unsigned int reg_data, chg_en;
++	unsigned int reg_data, chg_en, mode = MAX77705_CHG_MASK;
++	int is_online = 0;
++
++	if (!max77705_get_online(regmap, &is_online) && !is_online) {
++		*val = POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
+ 
+ 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
+-	if (!chg_en) {
+-		*val = POWER_SUPPLY_CHARGE_TYPE_NONE;
++	regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
++	if (!chg_en || !(mode & MAX77705_CHG_MASK)) {
++		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return 0;
+ 	}
+ 
+@@ -482,6 +493,19 @@
+ {
+ 	struct max77705_charger_data *chg =
+ 		container_of(work, struct max77705_charger_data, chgin_work);
++	int is_online = 0;
++
++	/* Restore normal charging mode when VBUS disappears so bypass never persists unplugged. */
++	if (!max77705_get_online(chg->regmap, &is_online) && !is_online) {
++		mutex_lock(&chg->mode_lock);
++		if (!chg->otg_enabled) {
++			regmap_field_write(chg->rfield[MAX77705_CHGPROT],
++					   MAX77705_CHGPROT_UNLOCKED);
++			regmap_field_write(chg->rfield[MAX77705_MODE],
++					   MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
++		}
++		mutex_unlock(&chg->mode_lock);
++	}
+ 
+ 	power_supply_changed(chg->psy_chg);
+ }
+@@ -589,12 +613,87 @@
+ 	if (err)
+ 		goto err;
+ 
++	if (info->constant_charge_current_max_ua > 0) {
++		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
++					   MAX77705_CURRENT_CHGIN_MIN,
++					   MAX77705_CURRENT_CHGIN_MAX,
++					   MAX77705_CURRENT_CHG_STEP,
++					   info->constant_charge_current_max_ua);
++		if (err)
++			goto err;
++	}
++
+ 	return 0;
+ 
+ err:
+ 	return dev_err_probe(chg->dev, err, "error while configuring");
+ 
+ }
++
++static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
++{
++	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
++	int ret;
++
++	mutex_lock(&chg->mode_lock);
++	ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 0);
++	if (!ret)
++		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
++					 MAX77705_OTG_CTRL | MAX77705_BUCK_MASK);
++	if (!ret)
++		chg->otg_enabled = true;
++	mutex_unlock(&chg->mode_lock);
++	power_supply_changed(chg->psy_chg);
++
++	return ret;
++}
++
++static int max77705_otg_vbus_disable(struct regulator_dev *rdev)
++{
++	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
++	int ret;
++
++	mutex_lock(&chg->mode_lock);
++	ret = regmap_field_write(chg->rfield[MAX77705_MODE],
++				 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
++	if (!ret)
++		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
++	if (!ret)
++		chg->otg_enabled = false;
++	mutex_unlock(&chg->mode_lock);
++	power_supply_changed(chg->psy_chg);
++
++	return ret;
++}
++
++static int max77705_otg_vbus_is_enabled(struct regulator_dev *rdev)
++{
++	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
++	int enabled;
++
++	mutex_lock(&chg->mode_lock);
++	enabled = chg->otg_enabled;
++	mutex_unlock(&chg->mode_lock);
++
++	return enabled;
++}
++
++static const struct regulator_ops max77705_otg_vbus_ops = {
++	.enable = max77705_otg_vbus_enable,
++	.disable = max77705_otg_vbus_disable,
++	.is_enabled = max77705_otg_vbus_is_enabled,
++};
++
++static const struct regulator_desc max77705_otg_vbus_desc = {
++	.name = "max77705-otg-vbus",
++	.of_match = "otg-vbus",
++	.regulators_node = "regulators",
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.ops = &max77705_otg_vbus_ops,
++	.fixed_uV = 5000000,
++	.n_voltages = 1,
++};
+ 
+ static int max77705_charger_probe(struct i2c_client *i2c)
+ {
+@@ -612,6 +711,7 @@
+ 		return -ENOMEM;
+ 
+ 	chg->dev = dev;
++	mutex_init(&chg->mode_lock);
+ 	i2c_set_clientdata(i2c, chg);
+ 
+ 	chip_desc = devm_kmemdup(dev, &max77705_charger_irq_chip,
+@@ -676,6 +776,19 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to enable charge\n");
+ 
++	{
++		struct regulator_config rcfg = {
++			.dev = dev,
++			.driver_data = chg,
++		};
++		struct regulator_dev *rdev;
++
++		rdev = devm_regulator_register(dev, &max77705_otg_vbus_desc, &rcfg);
++		if (IS_ERR(rdev))
++			return dev_err_probe(dev, PTR_ERR(rdev),
++					     "failed to register otg-vbus regulator\n");
++	}
++
+ 	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+ }
+ 
+@@ -684,13 +797,88 @@
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, max77705_charger_of_match);
++
++static ssize_t bypass_charging_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct max77705_charger_data *chg = dev_get_drvdata(dev);
++	unsigned int mode = 0;
++	int ret;
++
++	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n",
++			 (!(mode & MAX77705_CHG_MASK) && (mode & MAX77705_BUCK_MASK) &&
++			  !chg->otg_enabled) ? 1 : 0);
++}
++
++static ssize_t bypass_charging_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct max77705_charger_data *chg = dev_get_drvdata(dev);
++	bool bypass;
++	int ret;
++
++	ret = kstrtobool(buf, &bypass);
++	if (ret)
++		return ret;
++
++	mutex_lock(&chg->mode_lock);
++	if (chg->otg_enabled) {
++		mutex_unlock(&chg->mode_lock);
++		return -EBUSY;
++	}
++	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
++				 MAX77705_CHGPROT_UNLOCKED);
++	if (!ret)
++		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
++					 bypass ? MAX77705_BUCK_MASK :
++					 (MAX77705_CHG_MASK | MAX77705_BUCK_MASK));
++	mutex_unlock(&chg->mode_lock);
++	if (ret)
++		return ret;
++
++	power_supply_changed(chg->psy_chg);
++	dev_info(chg->dev, "bypass charging %s\n", bypass ? "enabled" : "disabled");
++	return count;
++}
++
++static DEVICE_ATTR_RW(bypass_charging);
++
++static struct attribute *max77705_charger_attrs[] = {
++	&dev_attr_bypass_charging.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(max77705_charger);
++
++static void max77705_charger_shutdown(struct i2c_client *client)
++{
++	struct max77705_charger_data *chg = i2c_get_clientdata(client);
++
++	if (!chg)
++		return;
++
++	mutex_lock(&chg->mode_lock);
++	chg->otg_enabled = false;
++	regmap_field_write(chg->rfield[MAX77705_CHGPROT],
++			   MAX77705_CHGPROT_UNLOCKED);
++	regmap_field_write(chg->rfield[MAX77705_MODE],
++			   MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
++	regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
++	mutex_unlock(&chg->mode_lock);
++}
+ 
+ static struct i2c_driver max77705_charger_driver = {
+ 	.driver = {
+ 		.name = "max77705-charger",
+ 		.of_match_table = max77705_charger_of_match,
++		.dev_groups = max77705_charger_groups,
+ 	},
+ 	.probe = max77705_charger_probe,
++	.shutdown = max77705_charger_shutdown,
+ };
+ module_i2c_driver(max77705_charger_driver);
+ 
+--- a/include/linux/power/max77705_charger.h
++++ b/include/linux/power/max77705_charger.h
+@@ -188,6 +188,8 @@
+ 	struct workqueue_struct *wqueue;
+ 	struct work_struct	chgin_work;
+ 	struct power_supply	*psy_chg;
++	struct mutex		mode_lock;
++	bool			otg_enabled;
+ };
+ 
+ #endif /* __MAX77705_CHARGER_H */
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -149,7 +149,7 @@
+ 	u32 data;
+ 
+ 	ret = power_supply_am_i_supplied(chip->battery);
+-	if (ret < 0) {
++	if (ret < 0 && !chip->enable_current_sense) {
+ 		*status = POWER_SUPPLY_STATUS_UNKNOWN;
+ 		return 0;
+ 	}

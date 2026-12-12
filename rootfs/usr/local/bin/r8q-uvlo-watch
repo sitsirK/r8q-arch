@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -u
+BAT=/sys/class/power_supply/max170xx_battery
+low_hits=0
+while true; do
+    sleep 10
+    [ -d "$BAT" ] || continue
+    cur=$(cat "$BAT/current_now" 2>/dev/null || echo 0)
+    vnow=$(cat "$BAT/voltage_now" 2>/dev/null || echo 4000000)
+    ocv=$(cat "$BAT/voltage_ocv" 2>/dev/null || echo 4000000)
+    cap=$(cat "$BAT/capacity" 2>/dev/null || echo 50)
+    if [ "$cur" -lt -50000 ] && { [ "$vnow" -lt 3480000 ] || { [ "$cap" -le 3 ] && [ "$ocv" -lt 3550000 ]; }; }; then
+        low_hits=$((low_hits + 1))
+        logger -t r8q-uvlo-watch "Low battery warning ($low_hits/2): vnow=$vnow ocv=$ocv cap=$cap%"
+        if [ "$low_hits" -ge 2 ]; then
+            logger -t r8q-uvlo-watch "Graceful poweroff to prevent PMIC UVLO bootloop"
+            systemctl poweroff --no-block
+            exit 0
+        fi
+    else
+        low_hits=0
+    fi
+done

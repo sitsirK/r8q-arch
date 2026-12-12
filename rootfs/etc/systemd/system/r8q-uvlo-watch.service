@@ -1,0 +1,15 @@
+[Unit]
+Description=R8Q Graceful Low-Voltage Shutdown Watch
+After=multi-user.target
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/r8q-uvlo-watch
+Restart=always
+RestartSec=5
+TimeoutStopSec=3s
+
+[Install]
+WantedBy=multi-user.target
